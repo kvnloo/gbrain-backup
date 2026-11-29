@@ -82,6 +82,17 @@ describe('harness-side routes', () => {
     expect(r.stdout).not.toContain(`[${CODE}]`);
   }, 60_000);
 
+  test('skillpack scaffold on a one-person brain stays silent on stderr (#10306)', async () => {
+    const b = box();
+    const bin = join(b.root, 'gbrain');
+    writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, '..', 'src', 'cli.ts')}' "$@"\n`);
+    chmodSync(bin, 0o755);
+    expect((await runCli(['init', '--pglite', '--no-embedding', '--non-interactive'], { env: b.env, cwd: b.root, timeoutMs: 120_000 })).exitCode).toBe(0);
+    const r = await runCli(['skillpack', 'scaffold', '--harness', 'openclaw', '--gbrain-bin', bin, '--workspace', join(b.home, '.openclaw', 'workspace'), '--dry-run', '--json'], { env: b.env, cwd: b.root });
+    expect(r.stderr).not.toContain(CODE);
+    expect(r.stdout).not.toContain(`[${CODE}]`);
+  }, 120_000);
+
   test('connect --harness hermes adds warnings to its receipt; --harness claude-code does not', async () => {
     const b = box();
     const file = join(b.root, 'creds.json');

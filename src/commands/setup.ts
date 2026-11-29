@@ -63,7 +63,7 @@ import { claudeUserSettingsPath, type ClaudeHookEvent } from '../core/bootstrap/
 import { readHarnessReceiptState } from '../core/bootstrap/format.ts';
 import { smokeStdioRegistration } from './doctor/checks/harness-wiring.ts';
 import { finishFreshSetupMigrations } from './setup-migrations.ts';
-import { loginOwnerId, readServesStatus, sharedStdioHarness, servesAfterLayout, servesApply, servesLines, servesOk, servesPreflight, type EntryBinding, type ServesOutcome, type ServesPlan } from './setup-serves.ts';
+import { exposureServesVia, loginOwnerId, readServesStatus, sharedStdioHarness, servesAfterLayout, servesApply, servesLines, servesOk, servesPreflight, type EntryBinding, type ServesOutcome, type ServesPlan } from './setup-serves.ts';
 import type { McpSurface } from '../mcp/surface.ts';
 import {
   SETUP_CAPABILITIES,
@@ -1116,16 +1116,6 @@ function describeInstructions(o: BrainFirstOutcome, dryRun: boolean): string {
   return `${describeBrainFirstOutcome(o, dryRun)} [${o.decision.source}; ${how}]`;
 }
 
-/** Whom the brain behind this launcher serves, for the shared-token warning; null when it cannot be read (the warning stays on). */
-function exposureServesVia(launcher: string | null | undefined): ExposureServes {
-  if (!launcher || !launcher.startsWith('/')) return null;
-  try {
-    const read = readServesStatus(launcher);
-    return 'status' in read ? read.status.serves : null;
-  } catch {
-    return null;
-  }
-}
 
 /** --serves several on the instructions alone: the brain must serve several people and its stdio server be bound. */
 function servesBound(flags: SetupFlags): boolean {

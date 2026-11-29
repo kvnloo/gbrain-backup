@@ -20,7 +20,9 @@
  */
 import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { resolveGbrainBin } from '../core/gbrain-bin.ts';
+import type { ExposureServes } from '../core/grants/shared-exposure.ts';
 import { openclawStateDir } from '../core/setup/brain-first.ts';
 import { chosenBrainEnv, companySourceFirst, COMPANY_SOURCE, labelsInCompany, mintedKeysReadCalls, shapeArgv, type BrainShape, type LayoutOutcome } from './setup-brain-layout.ts';
 import { opError, OperationError } from '../core/ops/contract.ts';
@@ -129,6 +131,18 @@ export function readServesStatus(launcher: string): { status: ServesStatus } | {
   const r = child(launcher, ['access', 'serves', '--json', '--no-open-pages']);
   const status = r.ok ? parsed<ServesStatus>(r.stdout) : null;
   return status && 'serves' in status ? { status } : { error: (r.stderr || r.stdout).trim() || 'gbrain access serves --json printed nothing' };
+}
+
+/** Whom the brain behind this launcher serves, for the shared-token warning; null when it cannot be read (the warning stays on). */
+export function exposureServesVia(launcher: string | null | undefined = resolveGbrainBin()): ExposureServes {
+  const bin = launcher ?? process.env.GBRAIN_BIN ?? process.env.GBRAIN_BIN_OVERRIDE ?? resolveGbrainBin();
+  if (!bin || (!bin.startsWith('/') && !isAbsolute(bin))) return null;
+  try {
+    const read = readServesStatus(bin);
+    return 'status' in read ? read.status.serves : null;
+  } catch {
+    return null;
+  }
 }
 
 export function servesUnreadable(error: string, harness: string): OperationError {
