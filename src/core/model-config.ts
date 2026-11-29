@@ -141,13 +141,26 @@ function discoveredOrStaticOpenAITier(tier: ModelTier): string {
   return typeof discovered === 'string' ? discovered : openaiStaticTierFallback()[tier];
 }
 
+function deepseekTier(tier: ModelTier): string {
+  switch (tier) {
+    case 'deep':
+      return 'deepseek:deepseek-v4-pro';
+    case 'utility':
+    case 'reasoning':
+    case 'subagent':
+    default:
+      return 'deepseek:deepseek-flash';
+  }
+}
+
 export const PROVIDER_TIER_DEFAULTS: ReadonlyArray<{
-  provider: 'anthropic' | 'openai';
+  provider: 'anthropic' | 'openai' | 'deepseek';
   envKey: string;
   tiers: (tier: ModelTier) => string;
 }> = [
   { provider: 'anthropic', envKey: 'ANTHROPIC_API_KEY', tiers: (tier) => TIER_DEFAULTS[tier] },
   { provider: 'openai', envKey: 'OPENAI_API_KEY', tiers: discoveredOrStaticOpenAITier },
+  { provider: 'deepseek', envKey: 'DEEPSEEK_API_KEY', tiers: deepseekTier },
 ];
 
 /** loadConfig, throw-safe (the hasAnthropicKey pattern): unreadable config = env-only. */

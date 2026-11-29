@@ -368,8 +368,26 @@ describe('resolveTierDefault — key-aware matrix (injected env used exclusively
     for (const id of Object.values(fallback)) expect(id.startsWith('openai:')).toBe(true);
   });
 
+  test('deepseek-only → deepseek tier defaults (#10686)', () => {
+    const env = { DEEPSEEK_API_KEY: 'sk-test' };
+    expect(resolveTierDefault('reasoning', env)).toBe('deepseek:deepseek-flash');
+    expect(resolveTierDefault('utility', env)).toBe('deepseek:deepseek-flash');
+    expect(resolveTierDefault('deep', env)).toBe('deepseek:deepseek-v4-pro');
+    expect(resolveTierDefault('subagent', env)).toBe('deepseek:deepseek-flash');
+  });
+
   test('both keys → anthropic wins (first table entry; zero change for keyed installs)', () => {
     const env = { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-test' };
+    expect(resolveTierDefault('reasoning', env)).toBe(TIER_DEFAULTS.reasoning);
+  });
+
+  test('openai + deepseek keys → openai wins (precedence order)', () => {
+    const env = { OPENAI_API_KEY: 'sk-test', DEEPSEEK_API_KEY: 'sk-deepseek-test' };
+    expect(resolveTierDefault('reasoning', env)).toBe(openaiStaticTierFallback().reasoning);
+  });
+
+  test('all three keys → anthropic wins', () => {
+    const env = { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-test', DEEPSEEK_API_KEY: 'sk-deepseek-test' };
     expect(resolveTierDefault('reasoning', env)).toBe(TIER_DEFAULTS.reasoning);
   });
 
@@ -378,15 +396,18 @@ describe('resolveTierDefault — key-aware matrix (injected env used exclusively
   });
 
   test('empty-string keys treated absent (#1249 posture)', () => {
-    const env = { ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '' };
+    const env = { ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', DEEPSEEK_API_KEY: '' };
     expect(resolveTierDefault('reasoning', env)).toBe(TIER_DEFAULTS.reasoning);
     const openaiOnly = { ANTHROPIC_API_KEY: '', OPENAI_API_KEY: 'sk-test' };
     expect(resolveTierDefault('reasoning', openaiOnly)).toBe(openaiStaticTierFallback().reasoning);
+    const deepseekOnly = { ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', DEEPSEEK_API_KEY: 'sk-test' };
+    expect(resolveTierDefault('reasoning', deepseekOnly)).toBe('deepseek:deepseek-flash');
   });
 
-  test('table order is the precedence contract: anthropic first, openai second', () => {
+  test('table order is the precedence contract: anthropic first, openai second, deepseek third', () => {
     expect(PROVIDER_TIER_DEFAULTS[0].provider).toBe('anthropic');
     expect(PROVIDER_TIER_DEFAULTS[1].provider).toBe('openai');
+    expect(PROVIDER_TIER_DEFAULTS[2].provider).toBe('deepseek');
   });
 });
 
