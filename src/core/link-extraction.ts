@@ -1596,9 +1596,11 @@ export interface FrontmatterFieldMapping {
    * array; resolver tries each. E.g. investors → ['companies', 'funds', 'people'].
    */
   dirHint: string | string[];
-  /** Bare values only link on an exact page reference; no title or keyword guessing. */
-  exactOnly?: boolean;
 }
+
+/** Fields whose bare values only link on an exact page reference (no title or keyword guessing). */
+const EXACT_ONLY_FIELDS = new Set(['source']);
+type ExactResolveOptions = ResolveOptions & { exactOnly?: boolean };
 
 /**
  * Canonical field → (type, direction, dir-hint) map. Consulted by
@@ -1631,7 +1633,7 @@ export const FRONTMATTER_LINK_MAP: FrontmatterFieldMapping[] = [
   { fields: ['discusses'], pageType: 'media', type: 'discusses', direction: 'outgoing', dirHint: ['books', 'concepts', 'companies', 'media'] },
   // Any page type
   { fields: ['sources'], type: 'discussed_in', direction: 'incoming', dirHint: ['source', 'media'] },
-  { fields: ['source'], type: 'source', direction: 'outgoing', dirHint: '', exactOnly: true /* already slug-shaped */ },
+  { fields: ['source'], type: 'source', direction: 'outgoing', dirHint: '' /* already slug-shaped */ },
   { fields: ['related', 'see_also'], type: 'related_to', direction: 'outgoing', dirHint: '' },
 ];
 
@@ -1640,8 +1642,11 @@ export const FRONTMATTER_LINK_MAP: FrontmatterFieldMapping[] = [
 export interface ResolveOptions {
   globalBasename?: boolean;
   selfSlug?: string;
-  /** Stop after exact, alias and basename steps (no title or keyword guessing). */
-  exactOnly?: boolean;
+}
+
+function resolveOptsFor(allowBasename: boolean, exactOnly: boolean, selfSlug: string): ExactResolveOptions | undefined {
+  if (!allowBasename && !exactOnly) return undefined;
+  return { ...(allowBasename ? { globalBasename: true, selfSlug } : {}), ...(exactOnly ? { exactOnly: true } : {}) };
 }
 
 export interface SlugResolver {
@@ -1857,7 +1862,7 @@ export function makeResolver(
       return resolveQualifiedSlug(engine, cache, exactSlugCandidates, targetSourceId, targetSlug);
     },
 
-    async resolve(name: string, dirHint?: string | string[], resolveOpts?: ResolveOptions): Promise<string | null> {
+    async resolve(name: string, dirHint?: string | string[], resolveOpts?: ExactResolveOptions): Promise<string | null> {
       if (!name || typeof name !== 'string') return null;
       const trimmed = name.trim();
       if (!trimmed) return null;
@@ -2113,9 +2118,7 @@ export async function extractFrontmatterLinks(
             ? resolver.resolveAttendance(linkTarget, mapping.dirHint)
             : parsedAttendance?.sourcePrefix
               ? Promise.resolve(null)
-              : resolver.resolve(linkTarget, mapping.dirHint, allowBasename || (mapping.exactOnly && !trimmedLookup.startsWith('[['))
-                ? { ...(allowBasename ? { globalBasename: true, selfSlug: slug } : {}), ...(mapping.exactOnly && !trimmedLookup.startsWith('[[') ? { exactOnly: true } : {}) }
-                : undefined));
+              : resolver.resolve(linkTarget, mapping.dirHint, resolveOptsFor(allowBasename, EXACT_ONLY_FIELDS.has(field) && !trimmedLookup.startsWith('[['), slug)));
           if (!resolved && allowBasename && typeof resolver.resolveBasenameMatches === 'function'
             && (!(canonicalAttendance && resolver.resolveAttendance) || (lookupValue.trim().startsWith('[[') && !linkTarget.includes('/')))) {
             const rawMatches = (await resolver.resolveBasenameMatches(linkTarget)).filter((s) => s !== slug);
