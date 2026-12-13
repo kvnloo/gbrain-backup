@@ -15,7 +15,7 @@ identifiers and attribution are available in the pre-removal Git revision
 **A concept a bulk edge-writing pass left an untyped link into no longer holds the page forever, so the input-purge cascade can release it and its stranded edges.**
 
 ### Fixed
-- A link row that carries no `link_type` states no relationship: `add_link` defaults `link_source` to `manual` and `link_type` to empty, so an untyped `manual` row is what a script that chose no verb leaves behind. The rebuild's stated-content check now ignores such a row (`src/core/persistence/concept-rebuild.ts`, `TYPED_LINK_STATES_STATED`), so a concept hidden by an input purge whose only "stated" content was untyped edges is rebuilt instead of being held indefinitely. A **typed** `manual` edge is still a claim and still holds the page exactly as before.
+- A link row that carries no `link_type` states no relationship: `add_link` defaults `link_source` to `manual` and `link_type` to empty, so an untyped `manual` row is what a script that chose no verb leaves behind. The rebuild's stated-content check now ignores such a row (`src/core/persistence/concept-rebuild.ts`, `TYPED_LINK_STATES_STATED`), so a concept hidden by an input purge whose only "stated" content was untyped edges is rebuilt instead of being held indefinitely. A **typed** `manual` edge is still a claim and still holds the page exactly as before. This is the same class of over-classification as #11211, in the `links` check rather than the `labels`/`frontmatter` ones.
 - Added `test/concept-rebuild-untyped-link-not-stated.test.ts` to pin the rule in both directions: an untyped edge into or out of a hidden concept does not hold it, and a typed one still does.
 
 ## [0.60.826.0] - 2026-12-09
