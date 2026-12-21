@@ -17,6 +17,7 @@ import { getImportOriginUri, tagImportOriginUri } from './duplicate-import-check
 import { realpathOrResolve } from './path-confine.ts';
 import { createHash } from 'crypto';
 import type { BrainEngine, FileSpec } from './engine.ts';
+import { IMAGE_IMPORT_STORAGE_ORIGIN, normalizeImageStoragePath, preserveImageAccessLabels, readRenamedImagePage, upsertImageAssetFile } from './engine-sql/image-files.ts';
 import { classifyImportHold, parseMarkdown, resolveParsedSubtype, type ParseOpts, type ParsedMarkdown } from './markdown.ts';
 import { alignWithStored } from './persistence/align-stored.ts';
 import { CODE_FILE_MAX_BYTES, isLargePageBytes } from './page-size-policy.ts';
@@ -1550,14 +1551,8 @@ async function applyImportTransaction(tx: BrainEngine, spec: ImportTransactionSp
   await tx.putPage(spec.slug, spec.page,
     spec.allowEmptyOverwrite === true ? { ...txOpts, allowEmptyOverwrite: true } : txOpts);
   if (spec.file) {
-    // page_id resolution after putPage so the new row's id is available.
     const stored = await tx.getPage(spec.slug, txOpts);
-    await tx.upsertFile({
-      ...spec.file,
-      source_id: sourceId,
-      page_slug: spec.slug,
-      page_id: stored?.id ?? null,
-    });
+    await upsertImageAssetFile(tx, { ...spec.file, source_id: sourceId, page_slug: spec.slug, page_id: stored?.id ?? null });
   }
   if (spec.chunks !== undefined) {
     await tx.deleteChunks(spec.slug, txOpts);
@@ -1831,6 +1826,7 @@ export async function importImageFile(
   opts: ImportImageOptions = {},
 ): Promise<ImportResult> {
   if (needsEngineScope(engine)) return withEngineScope(engine, () => importImageFile(engine, filePath, relativePath, opts));
+  const renamedFromPage = readRenamedImagePage(opts);
   const imageOriginUri = getImportOriginUri(opts) ?? (!opts.prepare ? pathToFileURL(realpathOrResolve(filePath)).href : undefined);
   if (!opts.prepare) await assertUnmanagedCanonicalWriter(engine, 'direct file import', { sourceId: opts.sourceId ?? 'default' });
   if (!opts.noEmbed && await embeddingSendBlocked(engine)) opts = { ...opts, noEmbed: true };
@@ -1867,14 +1863,15 @@ export async function importImageFile(
   const hash = createHash('sha256').update(buf).digest('hex');
 
   const existing = await engine.getPage(imageSlug, { ...sourceOpts, includeDeleted: true });
-  const hadProtectedOcr = !!existing && hasProtectedBody(existing.compiled_truth + '\n' + (existing.timeline || ''));
+  const prior = renamedFromPage ?? existing;
+  const hadProtectedOcr = !!prior && hasProtectedBody(prior.compiled_truth + '\n' + (prior.timeline || ''));
+  if (hadProtectedOcr && prior?.content_hash === hash) {
+    // OCR being disabled, failing, or returning clean text on a later run (including a rename)
+    // cannot make the same protected pixels safe for visual ranking.
+    return { slug: imageSlug, status: 'skipped', chunks: 0,
+      error: 'Image OCR contains protected sections. Remove that content from the source image and reimport the changed image.' };
+  }
   if (existing?.content_hash === hash) {
-    if (hadProtectedOcr) {
-      // OCR being disabled or failing on a later run cannot make the same
-      // protected pixels safe for visual ranking.
-      return { slug: imageSlug, status: 'skipped', chunks: 0,
-        error: 'Image OCR contains protected sections. Remove that content from the source image and reimport the changed image.' };
-    }
     // An unchanged legacy image still needs its full OCR/visual index rebuilt,
     // and so does an image whose earlier import lacked the visual vector or
     // OCR text this run would build (--no-embed, OCR budget skip, provider
@@ -1919,7 +1916,7 @@ export async function importImageFile(
   const ocr = opts.noEmbed
     ? { text: '', successful: false }
     : await _ocrLimiter(() => maybeOcr(engine, decoded.buf, decoded.mime));
-  if ((hadProtectedOcr || (existing?.content_hash === hash && await provenanceDistrusted(engine, existing.id))) && !ocr.successful) {
+  if ((hadProtectedOcr || (prior?.content_hash === hash && await provenanceDistrusted(engine, prior.id))) && !ocr.successful) {
     return { slug: imageSlug, status: 'skipped', chunks: 0,
       error: OCR_REQUIRED_ERROR };
   }
@@ -1946,12 +1943,8 @@ export async function importImageFile(
   }
 
   const filename = basename(relativePath);
-  const frontmatter: Record<string, unknown> = {
-    mime_type: decoded.mime,
-    bytes: buf.byteLength,
-    ...exif,
-    ...(ocr.successful ? { ocr_status: 'done' } : {}),
-  };
+  const baseFrontmatter: Record<string, unknown> = { mime_type: decoded.mime, bytes: buf.byteLength, ...exif, ...(ocr.successful ? { ocr_status: 'done' } : {}) };
+  const frontmatter = preserveImageAccessLabels(baseFrontmatter, prior?.frontmatter);
 
   // Single chunk per image. chunk_text holds OCR text or filename so
   // searchKeyword has something useful to match when image rows are opted in.
@@ -1965,11 +1958,8 @@ export async function importImageFile(
   };
 
   const fileSpec: FileSpec = {
-    filename,
-    storage_path: relativePath.replace(/[\\\/]/g, '/'),
-    mime_type: decoded.mime,
-    size_bytes: buf.byteLength,
-    content_hash: hash,
+    filename, storage_path: normalizeImageStoragePath(relativePath), mime_type: decoded.mime,
+    size_bytes: buf.byteLength, content_hash: hash, metadata: { storage_origin: IMAGE_IMPORT_STORAGE_ORIGIN },
   };
 
   const spec: ImportTransactionSpec = {
@@ -1986,7 +1976,7 @@ export async function importImageFile(
       frontmatter,
       content_hash: hash,
       source_path: relativePath,
-      ...((imageOriginUri) && (!existing?.source_uri || existing.source_uri.startsWith('file:')) ? { source_uri: imageOriginUri } : {}),
+      ...((imageOriginUri) && (!prior?.source_uri || prior.source_uri.startsWith('file:')) ? { source_uri: imageOriginUri } : {}),
     },
     // The image bytes are the source of truth and the body is OCR-derived:
     // a changed image whose OCR yields nothing legitimately blanks the body.
@@ -2019,7 +2009,8 @@ export async function importImageFile(
   };
 
   if (opts.prepare) return opts.prepare({ slug: imageSlug, observedRevision: existing?.knowledge_revision ?? null, noop: false,
-    result: { slug: imageSlug, status: 'imported', chunks: 1 }, validate: async () => {}, apply: tx => applyImportTransaction(tx, spec) });
+    result: { slug: imageSlug, status: 'imported', chunks: 1 }, validate: async () => {},
+    apply: (tx, preimage) => applyImportTransaction(tx, preimage ? { ...spec, hadExisting: false, basePage: preimage.page, page: { ...spec.page, frontmatter: preserveImageAccessLabels(baseFrontmatter, preimage.page.frontmatter) } } : spec) });
   await withImportTransaction(engine, spec);
 
   return { slug: imageSlug, status: 'imported', chunks: 1 };
