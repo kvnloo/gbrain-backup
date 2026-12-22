@@ -658,7 +658,9 @@ frozen manifest was classified under the old strategy. Connector sources
 
 A plain folder that is not inside any git repository registers as is: sync
 imports its files without Git, so there is no git history, and a file you
-remove from the folder keeps its page. A `--path` inside a git repository
+remove from the folder keeps its page.
+[Your files keep every byte](#an-import-keeps-your-files-as-you-wrote-them)
+when they are imported. A `--path` inside a git repository
 (or a subdirectory of one) needs at least one committed, tracked file under
 that path. `gbrain sources add` validates this at registration time and
 refuses a repository that doesn't qualify — a `git init` with no commit yet,
@@ -672,6 +674,35 @@ git -C <path> add -A   # gbrain-allow-shared-tree-git: first commit of a brand-n
 git -C <path> commit -m "initial import"
 gbrain sources add <id> --path <path>
 ```
+
+## An import keeps your files as you wrote them
+
+`gbrain sync`, `gbrain import` and the queued import job read a note that is
+already in its source folder and leave it alone. Comments, key order, leading
+zeros, dates, line endings, spacing and a missing header all stay. gbrain adds
+to the file only what the page has and the file doesn't say: a tag that was set
+in the database, or the corrected cells of a facts or takes table. If that
+can't be added without rewriting other lines, the file stays as it is and the
+import prints `was left as it is`.
+
+A write to the page itself, such as `put_page` or `add_timeline_entry`, still
+writes the note's file.
+
+### Text an older version changed
+
+Older versions rewrote each note on import (#13398). The brain's database keeps
+the text each import read for 30 days, or for 7 days when its write journal is
+over 8 GiB. After that it is gone. To keep it longer, run this now. It works on
+older versions too:
+
+```bash
+gbrain config set persistence.receipt_retention_days 365
+```
+
+The database then grows more. Don't purge these pages, and don't run
+`gbrain repair receipt-compaction --force`: both delete the stored text.
+Update gbrain before you put an earlier text back, because an older version
+changes the note again.
 
 Two details that are easy to miss:
 

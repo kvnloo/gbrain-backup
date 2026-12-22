@@ -1,0 +1,243 @@
+/**
+ * #13398: importing a file that already is its page's canonical file reads it and does not re-render it. `gbrain sync` of a
+ * plain folder (no Git, so no history to get the text back from), `gbrain import` of a file or folder inside its source root
+ * (a connector's folder too) and the queued `import` job all take this path (persistence/import-prepare.ts, kept-import-file.ts).
+ * Fails when: an import changes a byte the page did not add (a YAML comment, key order, `02134`, `1.10`, a date, a byte
+ * order mark, line endings, indentation, trailing spaces, a `## Timeline` heading), replaces a file it changes nothing in,
+ * drops what only the database holds, re-renders a note it cannot add that to, publishes a version that was only on disk
+ * while the import was prepared, or hands gbrain's own commit a secret that
+ * only the raw file shows. PGLite always; Postgres too when DATABASE_URL is set.
+ */
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { runImport } from '../src/commands/import.ts';
+import { performSync } from '../src/commands/sync.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
+import { parseGoogleSourceConfig, runGoogleSync } from '../src/core/google/google-source.ts';
+import { makeImportHandler } from '../src/core/minions/handlers/import.ts';
+import { operations } from '../src/core/operations.ts';
+import type { OperationContext } from '../src/core/ops/contract.ts';
+import { submissionAuthority } from '../src/core/persistence/authority.ts';
+import { sha256 } from '../src/core/persistence/digest.ts';
+import { managedImportContent, prepareManagedImportMutation, type ManagedImportIntent } from '../src/core/persistence/import-prepare.ts';
+import type { WriteRequest } from '../src/core/persistence/model.ts';
+import { getWorktreeBinding } from '../src/core/persistence/ownership.ts';
+import { runManagedSourceLifecycle } from '../src/core/persistence/source-lifecycle.ts';
+import { withCoordinatedWrite } from '../src/core/persistence/context.ts';
+import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { withEnv } from './helpers/with-env.ts';
+import { TEST_WRITE_ATTRIBUTION } from './helpers/write-attribution.ts';
+import { contact, createConnectorFixture, googleConfig, json, options, settleConnectorWrites, withGoogleAccount } from './helpers/connector-fixture.ts';
+import { managedBrain, settleManagedGitEffects, type ManagedBrain } from './helpers/managed-brain.ts';
+
+const backends = [undefined, ...(process.env.DATABASE_URL ? [process.env.DATABASE_URL] : [])];
+const S = 'notes-example';
+const FACTS = '<!--- gbrain:facts:begin -->\n| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |\n|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|\n| 1 | Likes tea | preference | 1.0 | world | medium | 2026-01-01 |  | chat |  |\n<!--- gbrain:facts:end -->';
+const ALICE = '---\n# reviewed by hand\ntitle: Alice Example\ntype: person\nzip: 02134\nversion: 1.10\nborn: 1990-04-02\ntags: [team, advisor] # two\n---\n\n# Alice Example\n\nWorks at acme-example.\n';
+const NOTES: Record<string, string> = {
+  'people/alice-example.md': ALICE,
+  'notes/plain.md': '# Garden plan\n\nPlant the beans in May.\n',
+  'notes/windows.md': '---\r\ntitle: Windows note\r\ntype: note\r\n---\r\n\r\nFirst line.\r\n\r\nSecond line.  \r\n',
+  'notes/bom.md': '\uFEFF---\ntitle: Marked\ntype: note\n---\n\nText.\n',
+  'notes/timeline.md': '---\ntitle: Dated\ntype: note\n---\n\nBody text.\n\n## Timeline\n\n- **2026-01-02** | Met alice-example\n',
+  'notes/spaces.md': '---\ntitle: Spaces\ntype: note\n---\n\n\n\n    indented code first\n\nEnd without newline   ',
+  'notes/facts.md': `---\ntitle: Facts\ntype: note\n---\n\n## Facts\n\n${FACTS}\n\nAfter.\n`,
+};
+
+interface Vault extends ManagedBrain { dir: string; write(path: string, text: string): string; read(path: string): string; sync(): ReturnType<typeof performSync> }
+/** A managed brain and a folder of notes registered as a source the way `gbrain sources add --path` does; `git` commits the folder first. */
+const vault = (url: string | undefined, files: Record<string, string>, run: (v: Vault) => Promise<void>, git = false) => managedBrain(async brain => {
+  const dir = join(brain.root, '..', 'vault');
+  mkdirSync(dir);
+  const write = (path: string, text: string) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), text); return join(dir, path); };
+  for (const [path, text] of Object.entries(files)) write(path, text);
+  if (git) { inGit(dir, 'init', '-q'); inGit(dir, 'add', '.'); inGit(dir, 'commit', '-qm', 'notes'); }
+  expect(await runManagedSourceLifecycle(brain.engine, { operation: 'add', sourceId: S, path: dir })).toMatchObject({ state: 'committed' });
+  await run({ ...brain, dir, write, read: path => readFileSync(join(dir, path), 'utf8'), sync: () => performSync(brain.engine, { sourceId: S, noPull: true, noEmbed: true }) });
+}, { databaseUrl: url });
+const inGit = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=Example', '-c', 'user.email=example@example.com', ...args], { encoding: 'utf8' });
+const importFile = async (engine: BrainEngine, path: string) => expect(await runImport(engine, [path, '--no-embed'], { sourceId: S })).toMatchObject({ errors: 0 });
+const page = (engine: BrainEngine, slug: string) => engine.getPage(slug, { sourceId: S });
+/** A tag the database holds and the file does not, as a write with `sync.write_through` off leaves it. */
+const databaseTag = (engine: BrainEngine, slug: string, tag: string) => engine.transaction(tx => withCoordinatedWrite(tx, [S], () => tx.addTag(slug, tag, { sourceId: S }), TEST_WRITE_ATTRIBUTION));
+
+/** The row of an import of `file`, admitted with the bytes it holds now. */
+async function admittedImport(engine: BrainEngine, file: string, sourcePath: string): Promise<WriteRequest> {
+  const binding = (await getWorktreeBinding(engine, S))!, bytes = readFileSync(file), hash = sha256(bytes);
+  const { slug, content } = managedImportContent(sourcePath, bytes);
+  const authority = await submissionAuthority({ engine, remote: false, sourceId: S } as OperationContext, 'put_page', S, binding.source_incarnation, slug);
+  const intent: ManagedImportIntent = { kind: 'managed_file_import', slug, content, sourcePath, path: sourcePath, inputPath: file, inputHash: hash, targetHash: hash, ownerEpoch: String(binding.owner_epoch), noEmbed: true };
+  return { request_id: 'example', operation: 'put_page', source_id: S, source_incarnation: binding.source_incarnation, slug, page_id: null,
+    principal_kind: authority.principal.kind, principal_id: authority.principal.id, authority, intent, worktree_id: binding.worktree_id } as unknown as WriteRequest;
+}
+
+describe.each(backends.map(url => [url ? 'postgres' : 'pglite', url] as const))('an import leaves its own file as it was written (%s)', (_name, url) => {
+  const ways: Array<[string, (v: Vault) => Promise<unknown>]> = [
+    ['gbrain sync of a plain folder', async v => expect(await v.sync()).toMatchObject({ status: 'synced', added: Object.keys(NOTES).length })],
+    ['gbrain import of single files', async v => { for (const path of Object.keys(NOTES)) await importFile(v.engine, join(v.dir, path)); }],
+    ['the queued import job', v => makeImportHandler(v.engine)({ data: { dir: v.dir, sourceId: S, noEmbed: true } } as never)],
+  ];
+  for (const [name, run] of ways) test(`${name} changes no byte and replaces no file`, () => vault(url, NOTES, async v => {
+    const state = () => Object.fromEntries(Object.keys(NOTES).map(path => { const { ino, mtimeMs } = statSync(join(v.dir, path)); return [path, { text: v.read(path), ino, mtimeMs }]; }));
+    const before = state();
+    await run(v);
+    expect(state()).toEqual(before);
+    expect((await page(v.engine, 'people/alice-example'))?.compiled_truth).toContain('Works at acme-example.');
+    expect((await page(v.engine, 'notes/plain'))?.title).toBe('Garden plan');
+    expect((await page(v.engine, 'notes/timeline'))?.timeline).toContain('Met alice-example');
+    expect(await v.sync()).toMatchObject({ status: 'synced', added: 0 });
+    expect(state()).toEqual(before);
+  }), 180_000);
+
+  test('an edit is kept as written, also one only in a comment', () => vault(url, { 'people/alice-example.md': ALICE }, async v => {
+    await v.sync();
+    const moved = ALICE.replace('acme-example.', 'widget-co.');
+    v.write('people/alice-example.md', moved);
+    expect(await v.sync()).toMatchObject({ status: 'synced', added: 1 });
+    expect((await page(v.engine, 'people/alice-example'))?.compiled_truth).toContain('Works at widget-co.');
+    expect(v.read('people/alice-example.md')).toBe(moved);
+    const commented = moved.replace('# reviewed by hand', '# reviewed by hand\n# second look in spring');
+    v.write('people/alice-example.md', commented);
+    expect((await v.sync()).status).toBe('synced');
+    expect(v.read('people/alice-example.md')).toBe(commented);
+  }), 180_000);
+
+  const list = '---\ntags:\n  - team # first\n  - advisor\nzip: 02134\n---\n\nText.\n', crlf = '---\r\ntitle: W\r\nzip: 02134\r\n---\r\n\r\nText.  \r\n', bare = 'Just text,  no title.  \n\n\n';
+  const tagged: Array<[string, string, string]> = [
+    ['a one-line list', ALICE, ALICE.replace('[team, advisor]', '[team, advisor, database-only]')],
+    ['a one-line list with spaces inside', ALICE.replace('[team, advisor]', '[ team,advisor   ]'), ALICE.replace('[team, advisor]', '[ team,advisor, database-only   ]')],
+    ['a block list', list, list.replace('  - advisor\n', '  - advisor\n  - database-only\n')],
+    ['no tags key, Windows line endings', crlf, crlf.replace('02134\r\n', '02134\r\ntags: [database-only]\r\n')],
+    ['no frontmatter (what the import read is written above the text)', bare, `---\ntitle: N4\ntype: note\ntags: [database-only]\n---\n\n${bare}`],
+  ];
+  test('a tag only the database holds is the one thing added', () => vault(url, Object.fromEntries(tagged.map(([, text], i) => [`misc/n${i}.md`, text])), async v => {
+    await v.sync();
+    for (const [i, [name, text, expected]] of tagged.entries()) {
+      await databaseTag(v.engine, `misc/n${i}`, 'database-only');
+      const file = v.write(`misc/n${i}.md`, text.replace(/(Text|Works|Just)/, 'Now $1'));
+      await importFile(v.engine, file);
+      expect([name, v.read(`misc/n${i}.md`)]).toEqual([name, expected.replace(/(Text|Works|Just)/, 'Now $1')]);
+      expect(await v.engine.getTags(`misc/n${i}`, { sourceId: S })).toContain('database-only');
+    }
+  }), 180_000);
+
+  test('a note that cannot take the tag without a rewrite is imported and left as it is', () => vault(url, { 'misc/odd.md': '---\ntags: &t [team]\nzip: 02134\n---\n\nText.\n' }, async v => {
+    await v.sync();
+    await databaseTag(v.engine, 'misc/odd', 'database-only');
+    const edited = v.read('misc/odd.md').replace('Text.', 'New text.');
+    await importFile(v.engine, v.write('misc/odd.md', edited));
+    expect(v.read('misc/odd.md')).toBe(edited);
+    expect((await page(v.engine, 'misc/odd'))?.compiled_truth).toBe('New text.');
+  }), 180_000);
+
+  test('a repaired facts table changes only the cell that was wrong', () => vault(url, {}, async v => {
+    const note = (confidence: string) => `---\r\n# keep\r\nzip: 02134\r\n---\r\n\r\n  Intro.  \r\n\r\n${FACTS.replace('| 1.0 |', `| ${confidence} |`)}\n\r\nAfter.  \r\n\r\n\r\n`;
+    await importFile(v.engine, v.write('notes/percent.md', note('90%')));
+    expect(v.read('notes/percent.md')).toBe(note('0.9'));
+    expect(await v.sync()).toMatchObject({ status: 'synced', added: 0 });
+  }), 180_000);
+
+  test('an agent can still write to a page whose file was kept', () => vault(url, { 'notes/plain.md': NOTES['notes/plain.md']!, 'notes/windows.md': NOTES['notes/windows.md']!, 'people/alice-example.md': ALICE }, async v => {
+    await v.sync();
+    for (const slug of ['notes/plain', 'notes/windows', 'people/alice-example']) {
+      await operations.find(op => op.name === 'add_timeline_entry')!.handler({ ...v.ctx, sourceId: S }, { slug, date: '2026-05-04', summary: 'Checked with the owner' });
+      expect(v.read(`${slug}.md`)).toContain('Checked with the owner');
+    }
+  }), 180_000);
+
+  test('in a Git checkout the file is committed as written, unless only its raw text holds a secret', () => vault(url, { 'seed.md': 'Seed.\n' }, async v => {
+    const note = (comment: string) => `---\n# ${comment}\nzip: 02134\n---\n\nText.\n`;
+    await v.engine.executeRaw("UPDATE persistence_host_bindings SET git_durability='enabled'");
+    const secret = note(`key ${'AKIA' + 'Z7QX4N2MPLR9TKWB'}`);
+    await importFile(v.engine, v.write('a.md', note('by hand')));
+    await importFile(v.engine, v.write('b.md', secret));
+    await settleManagedGitEffects(v.engine, S);
+    expect([v.read('a.md'), v.read('b.md')]).toEqual([note('by hand'), secret]);
+    expect(await page(v.engine, 'b')).toBeTruthy();
+    expect(inGit(v.dir, 'status', '--porcelain', '-uall').split('\n').filter(Boolean)).toEqual(['?? b.md']);
+    expect(inGit(v.dir, 'show', 'HEAD:a.md')).toBe(note('by hand'));
+  }, true), 180_000);
+
+  test('gbrain sync of a Git checkout adds only the database tag and the repaired cell, committed or not', () => vault(url, { 'seed.md': 'Seed.\n' }, async v => {
+    const table = (confidence: string) => `---\n# keep\nzip: 02134\nversion: 1.10\n---\n\nIntro.  \n\n${FACTS.replace('| 1.0 |', `| ${confidence} |`)}\n\nAfter.\n`;
+    const files: Record<string, [string, string]> = {
+      'people/alice-example.md': [ALICE, ALICE.replace('[team, advisor]', '[team, advisor, database-only]')],
+      'notes/percent.md': [table('90%'), table('0.9')],
+      'misc/odd.md': ['---\ntags: &t [team]\nzip: 02134\n---\n\nText.\n', '---\ntags: &t [team]\nzip: 02134\n---\n\nText.\n'],
+    };
+    await v.engine.executeRaw("UPDATE persistence_host_bindings SET git_durability='enabled'");
+    for (const [path, [text]] of Object.entries(files)) v.write(path, text.replace('90%', '1.0'));
+    inGit(v.dir, 'add', '.'); inGit(v.dir, 'commit', '-qm', 'notes');
+    await v.sync();
+    for (const slug of ['people/alice-example', 'misc/odd']) await databaseTag(v.engine, slug, 'database-only');
+    for (const [round, commit] of [['Once', true], ['Twice', false]] as const) {
+      const edited = (text: string) => text.replace(/(Works|After|Text)/, `${round} $1`);
+      for (const [path, [text]] of Object.entries(files)) v.write(path, edited(text));
+      if (commit) inGit(v.dir, 'commit', '-qam', round);
+      await performSync(v.engine, { sourceId: S, noPull: true, noEmbed: true, workingTree: !commit });
+      for (const [path, [, expected]] of Object.entries(files)) {
+        expect([round, path, v.read(path)]).toEqual([round, path, edited(expected)]);
+        expect((await page(v.engine, path.replace('.md', '')))?.compiled_truth).toContain(round);
+      }
+      expect(await v.engine.getTags('people/alice-example', { sourceId: S })).toContain('database-only');
+      await settleManagedGitEffects(v.engine, S);
+      inGit(v.dir, 'add', '.'); inGit(v.dir, 'commit', '-qm', `${round}, settled`, '--allow-empty');
+      await v.sync();
+    }
+  }, true), 180_000);
+
+  test('on a git-canonical source a file whose raw text holds a secret waits for its owner to commit it', () => vault(url, { 'seed.md': 'Seed.\n' }, async v => {
+    await v.engine.executeRaw("UPDATE persistence_host_bindings SET git_durability='enabled'");
+    await v.engine.executeRaw(`UPDATE sources SET config = config || '{"canonical":"git"}'::jsonb WHERE id=$1`, [S]);
+    const secret = `---\n# key ${'AKIA' + 'Z7QX4N2MPLR9TKWB'}\nzip: 02134\n---\n\nText.\n`, file = v.write('b.md', secret);
+    const refused = await runImport(v.engine, [file, '--no-embed'], { sourceId: S });
+    expect(refused).toMatchObject({ imported: 0, errors: 1 });
+    expect(JSON.stringify(refused.failures)).toContain('looks like a secret');
+    expect([await page(v.engine, 'b'), inGit(v.dir, 'status', '--porcelain', '-uall').trim()]).toEqual([null, '?? b.md']);
+    inGit(v.dir, 'add', 'b.md'); inGit(v.dir, 'commit', '-qm', 'reviewed by its owner');
+    await importFile(v.engine, file);
+    expect(await page(v.engine, 'b')).toBeTruthy();
+    expect([v.read('b.md'), inGit(v.dir, 'status', '--porcelain', '-uall')]).toEqual([secret, '']);
+  }, true), 180_000);
+
+  test('a version saved and undone while the import is prepared is not published', () => vault(url, { 'notes/plain.md': '# Garden plan\n\nPlant the beans in May.\n' }, async v => {
+    const file = join(v.dir, 'notes/plain.md'), before = v.read('notes/plain.md');
+    let swapped = 0;
+    const engine = new Proxy(v.engine, { get: (target, key) => {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return key !== 'readPageSnapshot' ? value.bind(target) : async (...args: unknown[]) => { swapped++; writeFileSync(file, 'Half an edit.\n'); return value.apply(target, args); };
+    } });
+    const row = await admittedImport(v.engine, file, 'notes/plain.md');
+    await expect(prepareManagedImportMutation(engine, row, { engine: engine.kind })).rejects.toMatchObject({ code: 'source_changed' });
+    expect(swapped).toBeGreaterThan(0);
+    writeFileSync(file, before);
+    await importFile(v.engine, file);
+    expect(v.read('notes/plain.md')).toBe(before);
+  }), 180_000);
+});
+
+describe('a folder a connector fills', () => {
+  const { engines, env, boundSource, setup, teardown } = createConnectorFixture();
+  beforeAll(setup, 120_000);
+  afterAll(teardown);
+
+  test('gbrain import of a contact page a person edited keeps their edit as written', () => withEnv(env, async () => {
+    for (const engine of engines) {
+      const f = await boundSource(engine, googleConfig);
+      await runGoogleSync(engine, f.id, parseGoogleSourceConfig(googleConfig, f.dir), options,
+        withGoogleAccount(async () => json({ connections: [{ ...contact('c0012', 'Alice Example'), phoneNumbers: [{ value: '02025550101' }] }], nextSyncToken: 'synthetic' })));
+      await settleConnectorWrites(engine, f.id);
+      await disposePersistenceConsumer(engine);
+      const file = join(f.dir, 'people/alice-example.md');
+      const edited = readFileSync(file, 'utf8').replace('---\n', '---\n# met in spring\nzip: 02134\n') + '\n## My notes\n\n    code\n\nAsked for 1.10.  \n';
+      expect(edited).toContain('02025550101');
+      writeFileSync(file, edited);
+      expect(await runImport(engine, [f.dir, '--no-embed'], { sourceId: f.id })).toMatchObject({ imported: 1, errors: 0 });
+      expect(readFileSync(file, 'utf8')).toBe(edited);
+      expect((await engine.getPage('people/alice-example', { sourceId: f.id }))?.compiled_truth).toContain('Asked for 1.10.');
+    }
+  }), 180_000);
+});
