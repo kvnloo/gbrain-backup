@@ -264,7 +264,7 @@ export async function forgetFactInFence(
       if (!first || !regions.includes(at.region) || !fence.includes(FENCE_BEGIN)) return fence;
       first = false;
       return strikeFenceRow(fence, row.row_num!, strikeRow) ?? fence;
-    }));
+    }, { createVersion: true }));
   };
   let mirrorWarning: string | undefined;
   const strikeDbBody = async (): Promise<void> => {
