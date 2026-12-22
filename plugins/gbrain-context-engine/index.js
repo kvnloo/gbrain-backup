@@ -851,7 +851,7 @@ CREATE TRIGGER pages_content_author BEFORE UPDATE ON pages FOR EACH ROW EXECUTE 
     ${i} AS narrower_cand
   FROM ROWS FROM (jsonb_to_recordset(${JSON.stringify(n)}::text::jsonb) AS (row_num integer, claim text, visibility text, fp text)) WITH ORDINALITY AS i(row_num, claim, visibility, fp, ord)
   CROSS JOIN v
-  ORDER BY i.ord`),l=await e(s,a),c=r.hideHeld?l.flatMap((f,h)=>f.narrower_cand===!0?[h]:[]):[],d=new Set,p=new Set;if(c.length){let f=Ye(Re`WITH narrower_facts AS MATERIALIZED (
+  ORDER BY i.ord`),l=await e(s,a,{jitOff:!0}),c=r.hideHeld?l.flatMap((f,h)=>f.narrower_cand===!0?[h]:[]):[],d=new Set,p=new Set;if(c.length){let f=Ye(Re`WITH narrower_facts AS MATERIALIZED (
         SELECT f.row_num, f.fact FROM facts f
         WHERE f.source_id = ${t.sourceId}::text AND f.source_markdown_slug = ${t.slug}::text
           AND f.expired_at IS NULL AND ${ve(Ql("f"))}
