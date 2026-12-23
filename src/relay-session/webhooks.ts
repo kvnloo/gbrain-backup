@@ -507,10 +507,10 @@ export function enqueueWebhookDeliveriesForEventInTx(
 ): number {
   const nowMs = input.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const activeHooks = store
-    .prepareStatement("SELECT webhook_id, grant_id, event_kinds_json, session_filter FROM relay_v2_webhooks WHERE status = 'active' AND expires_at > ?")
+  const subscribedHooks = store
+    .prepareStatement("SELECT webhook_id, grant_id, event_kinds_json, session_filter FROM relay_v2_webhooks WHERE status IN ('active', 'paused_circuit_open') AND expires_at > ?")
     .all(nowIso) as Array<{ webhook_id: string; grant_id: string; event_kinds_json: string; session_filter: string | null }>;
-  if (activeHooks.length === 0) return 0;
+  if (subscribedHooks.length === 0) return 0;
 
   const sess = store.getSession(input.sessionId);
   if (!sess) return 0;
@@ -551,7 +551,7 @@ export function enqueueWebhookDeliveriesForEventInTx(
       });
 
   let enqueued = 0;
-  for (const wh of activeHooks) {
+  for (const wh of subscribedHooks) {
     if (wh.session_filter && wh.session_filter !== input.sessionId) continue;
     let kinds: string[] = [];
     try { kinds = JSON.parse(wh.event_kinds_json) as string[]; } catch { continue; }
@@ -658,10 +658,10 @@ export function enqueueMailboxWebhookDeliveriesInTx(
 ): number {
   const nowMs = input.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const activeHooks = store
-    .prepareStatement("SELECT webhook_id, grant_id, event_kinds_json FROM relay_v2_webhooks WHERE status = 'active' AND expires_at > ?")
+  const subscribedHooks = store
+    .prepareStatement("SELECT webhook_id, grant_id, event_kinds_json FROM relay_v2_webhooks WHERE status IN ('active', 'paused_circuit_open') AND expires_at > ?")
     .all(nowIso) as Array<{ webhook_id: string; grant_id: string; event_kinds_json: string }>;
-  if (activeHooks.length === 0) return 0;
+  if (subscribedHooks.length === 0) return 0;
 
   const targetPrincipal = input.eventKind === 'mailbox.message.acked' ? input.fromPrincipalId : input.toPrincipalId;
   const requiredScope = input.eventKind === 'mailbox.message.acked' ? 'mailbox:status' : 'mailbox:poll';
@@ -684,7 +684,7 @@ export function enqueueMailboxWebhookDeliveriesInTx(
   });
 
   let enqueued = 0;
-  for (const wh of activeHooks) {
+  for (const wh of subscribedHooks) {
     let kinds: string[] = [];
     try { kinds = JSON.parse(wh.event_kinds_json) as string[]; } catch { continue; }
     if (!kinds.includes(input.eventKind)) continue;
@@ -750,6 +750,8 @@ export interface DeliverWebhooksSummary {
 }
 
 interface ClaimedDelivery {
+  wh_status: RelayV2WebhookStatus;
+  next_attempt_at: string;
   delivery_id: string;
   webhook_id: string;
   session_id: string | null;
@@ -762,10 +764,49 @@ interface ClaimedDelivery {
   grant_id: string;
 }
 
+function isSubscribedStatus(status: string): boolean {
+  return status === 'active' || status === 'paused_circuit_open';
+}
+
+function recordWebhookFailure(store: RelayV2Store, webhookId: string, threshold: number) {
+  store.prepareStatement(
+    `UPDATE relay_v2_webhooks SET consecutive_failures = consecutive_failures + 1,
+       status = CASE WHEN consecutive_failures + 1 >= ? THEN 'paused_circuit_open' ELSE status END
+     WHERE webhook_id = ? AND status IN ('active', 'paused_circuit_open')`,
+  ).run(threshold, webhookId);
+}
+
 function computeBackoffDelayMs(attemptNum: number, schedule: readonly number[]): number {
   if (schedule.length === 0) return 5_000;
   const idx = Math.max(0, Math.min(attemptNum - 1, schedule.length - 1));
   return schedule[idx]!;
+}
+
+function selectDueDeliveries(store: RelayV2Store, nowIso: string, batchSize: number) {
+  // next_attempt_at holds both retry deadlines and claim leases. Selecting and leasing
+  // the probe in one transaction keeps overlapping dispatchers from claiming two.
+  return store
+    .prepareStatement(
+      `WITH probes AS (
+         SELECT (SELECT p.rowid FROM relay_v2_webhook_deliveries p
+                 WHERE p.webhook_id = w.webhook_id AND p.status = 'pending'
+                 ORDER BY p.next_attempt_at, p.rowid LIMIT 1) AS delivery_rowid
+         FROM relay_v2_webhooks w
+         WHERE w.status = 'paused_circuit_open' AND NOT EXISTS (
+           SELECT 1 FROM relay_v2_webhook_deliveries held
+           WHERE held.webhook_id = w.webhook_id AND held.status != 'delivered' AND held.next_attempt_at > ?
+         )
+       )
+       SELECT d.delivery_id, d.webhook_id, d.session_id, d.mailbox_message_id, d.event_seq, d.payload_json, d.attempts, d.next_attempt_at,
+              w.url, w.secret_plain, w.grant_id, w.status AS wh_status, w.expires_at AS wh_expires_at
+       FROM relay_v2_webhook_deliveries d
+       JOIN relay_v2_webhooks w ON w.webhook_id = d.webhook_id
+       WHERE d.status = 'pending' AND d.next_attempt_at <= ?
+         AND (w.status != 'paused_circuit_open' OR w.expires_at <= ? OR d.rowid IN (SELECT delivery_rowid FROM probes))
+       ORDER BY d.next_attempt_at ASC, d.rowid ASC
+       LIMIT ?`,
+    )
+    .all(nowIso, nowIso, nowIso, batchSize) as Array<ClaimedDelivery & { wh_expires_at: string }>;
 }
 
 export async function deliverDueWebhooksOnce(
@@ -795,17 +836,7 @@ export async function deliverDueWebhooksOnce(
   const leaseUntilIso = new Date(claimNowMs + claimLeaseMs).toISOString();
 
   const claimed: ClaimedDelivery[] = store.runInImmediateTx(() => {
-    const rows = store
-      .prepareStatement(
-        `SELECT d.delivery_id, d.webhook_id, d.session_id, d.mailbox_message_id, d.event_seq, d.payload_json, d.attempts,
-                w.url, w.secret_plain, w.grant_id, w.status AS wh_status, w.expires_at AS wh_expires_at
-         FROM relay_v2_webhook_deliveries d
-         JOIN relay_v2_webhooks w ON w.webhook_id = d.webhook_id
-         WHERE d.status = 'pending' AND d.next_attempt_at <= ?
-         ORDER BY d.next_attempt_at ASC, d.rowid ASC
-         LIMIT ?`,
-      )
-      .all(claimNowIso, batchSize) as Array<ClaimedDelivery & { wh_status: string; wh_expires_at: string }>;
+    const rows = selectDueDeliveries(store, claimNowIso, batchSize);
 
     const out: ClaimedDelivery[] = [];
     for (const r of rows) {
@@ -818,8 +849,8 @@ export async function deliverDueWebhooksOnce(
         summary.dlq++;
         continue;
       }
-      if (r.wh_status !== 'active' || !(Date.parse(r.wh_expires_at) > claimNowMs)) {
-        const errReason = r.wh_status !== 'active' ? 'webhook_' + r.wh_status : 'webhook_expired';
+      if (!isSubscribedStatus(r.wh_status) || !(Date.parse(r.wh_expires_at) > claimNowMs)) {
+        const errReason = isSubscribedStatus(r.wh_status) ? 'webhook_expired' : 'webhook_' + r.wh_status;
         store.prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = 'dlq', last_error = ? WHERE delivery_id = ? AND status = 'pending'").run(errReason, r.delivery_id);
         summary.dropped_revoked++;
         summary.dlq++;
@@ -853,6 +884,15 @@ export async function deliverDueWebhooksOnce(
   summary.claimed = claimed.length;
 
   for (const item of claimed) {
+    // A sibling can trip the circuit after the batch was leased, including during DNS or connect.
+    const deferForCircuit = (status: string | undefined) => {
+      if (item.wh_status === 'paused_circuit_open' || status !== 'paused_circuit_open') return false;
+      store.prepareStatement("UPDATE relay_v2_webhook_deliveries SET next_attempt_at = ? WHERE delivery_id = ? AND status = 'pending' AND next_attempt_at = ?")
+        .run(item.next_attempt_at, item.delivery_id, leaseUntilIso);
+      return true;
+    };
+    const current = store.prepareStatement('SELECT status FROM relay_v2_webhooks WHERE webhook_id = ?').get(item.webhook_id) as { status: string } | null;
+    if (deferForCircuit(current?.status)) continue;
     const deadlineMs = Date.now() + timeoutMs;
     // Step 2: Resolve & vet URL/DNS via net-guard-v2 OUTSIDE SQLite tx.
     let resolved;
@@ -875,9 +915,7 @@ export async function deliverDueWebhooksOnce(
           .prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = ?, attempts = ?, next_attempt_at = ?, last_status_code = NULL, last_error = ? WHERE delivery_id = ? AND status = 'pending' AND next_attempt_at = ?")
           .run(nextStatus, nextAttempts, nextAt, stripUrlSecrets(errCode), item.delivery_id, leaseUntilIso);
         if (upd.changes === 1) {
-          store
-            .prepareStatement("UPDATE relay_v2_webhooks SET consecutive_failures = consecutive_failures + 1, status = CASE WHEN consecutive_failures + 1 >= ? THEN 'paused_circuit_open' ELSE status END WHERE webhook_id = ? AND status = 'active'")
-            .run(circuitThreshold, item.webhook_id);
+          recordWebhookFailure(store, item.webhook_id, circuitThreshold);
         }
         return upd.changes === 1;
       });
@@ -897,7 +935,8 @@ export async function deliverDueWebhooksOnce(
         throw new PreSendDroppedError('delivery_claim_lease_lost');
       }
       const whRow = store.prepareStatement('SELECT grant_id, status, expires_at FROM relay_v2_webhooks WHERE webhook_id = ?').get(item.webhook_id) as { grant_id: string; status: string; expires_at: string } | null;
-      if (!whRow || whRow.status !== 'active' || !(Date.parse(whRow.expires_at) > gateNowMs)) {
+      if (deferForCircuit(whRow?.status)) throw new PreSendDroppedError('paused_circuit_open');
+      if (!whRow || !isSubscribedStatus(whRow.status) || !(Date.parse(whRow.expires_at) > gateNowMs)) {
         store.prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = 'dlq', last_error = 'webhook_disabled' WHERE delivery_id = ? AND status = 'pending'").run(item.delivery_id);
         throw new PreSendDroppedError('webhook_disabled');
       }
@@ -979,7 +1018,7 @@ export async function deliverDueWebhooksOnce(
             preSendGate();
             return { ok: true };
           } catch (gateErr) {
-            return { ok: false, reason: gateErr instanceof Error ? gateErr.message : 'pre_write_aborted' };
+            return { ok: false, reason: gateErr instanceof PreSendDroppedError ? gateErr.dropReason : 'pre_write_aborted' };
           }
         },
       });
@@ -991,7 +1030,8 @@ export async function deliverDueWebhooksOnce(
             .prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = 'delivered', attempts = attempts + 1, last_status_code = ?, last_error = NULL WHERE delivery_id = ? AND status = 'pending' AND next_attempt_at = ?")
             .run(resp.statusCode, item.delivery_id, leaseUntilIso);
           if (upd.changes === 1) {
-            store.prepareStatement('UPDATE relay_v2_webhooks SET consecutive_failures = 0 WHERE webhook_id = ?').run(item.webhook_id);
+            store.prepareStatement("UPDATE relay_v2_webhooks SET consecutive_failures = 0, status = 'active' WHERE webhook_id = ? AND status = ?")
+              .run(item.webhook_id, item.wh_status);
           }
           return upd.changes === 1;
         });
@@ -1006,9 +1046,7 @@ export async function deliverDueWebhooksOnce(
             .prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = ?, attempts = ?, next_attempt_at = ?, last_status_code = ?, last_error = ? WHERE delivery_id = ? AND status = 'pending' AND next_attempt_at = ?")
             .run(nextStatus, nextAttempts, nextAt, resp.statusCode, 'http_' + resp.statusCode, item.delivery_id, leaseUntilIso);
           if (upd.changes === 1) {
-            store
-              .prepareStatement("UPDATE relay_v2_webhooks SET consecutive_failures = consecutive_failures + 1, status = CASE WHEN consecutive_failures + 1 >= ? THEN 'paused_circuit_open' ELSE status END WHERE webhook_id = ? AND status = 'active'")
-              .run(circuitThreshold, item.webhook_id);
+            recordWebhookFailure(store, item.webhook_id, circuitThreshold);
           }
           return upd.changes === 1;
         });
@@ -1019,12 +1057,8 @@ export async function deliverDueWebhooksOnce(
       }
     } catch (err) {
       if (err instanceof PreSendDroppedError || (err instanceof NetGuardV2Error && err.code === 'pre_write_aborted')) {
-        if (!(err instanceof PreSendDroppedError) && err.message === 'delivery_claim_lease_lost') {
-          continue;
-        }
-        if (err instanceof PreSendDroppedError && err.message === 'delivery_claim_lease_lost') {
-          continue;
-        }
+        const reason = err instanceof PreSendDroppedError ? err.dropReason : err.message;
+        if (reason === 'delivery_claim_lease_lost' || reason === 'paused_circuit_open') continue;
         summary.dropped_revoked++;
         summary.dlq++;
         continue;
@@ -1041,9 +1075,7 @@ export async function deliverDueWebhooksOnce(
           .prepareStatement("UPDATE relay_v2_webhook_deliveries SET status = ?, attempts = ?, next_attempt_at = ?, last_status_code = NULL, last_error = ? WHERE delivery_id = ? AND status = 'pending' AND next_attempt_at = ?")
           .run(nextStatus, nextAttempts, nextAt, stripUrlSecrets(errMsg).slice(0, 256), item.delivery_id, leaseUntilIso);
         if (upd.changes === 1) {
-          store
-            .prepareStatement("UPDATE relay_v2_webhooks SET consecutive_failures = consecutive_failures + 1, status = CASE WHEN consecutive_failures + 1 >= ? THEN 'paused_circuit_open' ELSE status END WHERE webhook_id = ? AND status = 'active'")
-            .run(circuitThreshold, item.webhook_id);
+          recordWebhookFailure(store, item.webhook_id, circuitThreshold);
         }
         return upd.changes === 1;
       });
